@@ -34,15 +34,19 @@ function log(level, connId, msg, extra) {
 
 // ─── Query log ───────────────────────────────────────────────────────────────
 
-const queryLogStream = fs.createWriteStream(
-  path.resolve(config.logFile),
-  { flags: "a" }
-);
+const queryLogPath = path.resolve(config.logFile);
 
 function logQuery(connId, kind, text) {
   const ts = new Date().toISOString();
-  const oneLine = text.replace(/\r?\n/g, "\\n").replace(/\r/g, "");
-  queryLogStream.write(`${ts} #${connId} [${kind}] ${oneLine}\n`);
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  try {
+    fs.appendFileSync(
+      queryLogPath,
+      `--- ${ts} #${connId} [${kind}] ---\n${normalized}\n\n`
+    );
+  } catch (err) {
+    log("ERROR", connId, `Failed writing query log: ${err.message}`);
+  }
   log("INFO", connId, `${kind}: ${text.length > 200 ? text.slice(0, 200) + "…" : text}`);
 }
 
@@ -216,6 +220,252 @@ function extractSqlBatch(pkt) {
   return body.subarray(allHeadersLen).toString("utf16le");
 }
 
+function quoteSqlString(text, unicode = true) {
+  return `${unicode ? "N" : ""}'${text.replace(/'/g, "''")}'`;
+}
+
+function decodeRpcTextValue(type, data) {
+  if (type === 0xE7 || type === 0xEF) return data.toString("utf16le");
+  if (type === 0xA7 || type === 0xAF) return data.toString("utf8");
+  return null;
+}
+
+function readUIntLEAny(buf) {
+  let n = 0;
+  for (let i = 0; i < buf.length; i++) n += buf[i] * (2 ** (8 * i));
+  return n;
+}
+
+function readIntLEAny(buf) {
+  if (buf.length === 0) return 0;
+  const unsigned = BigInt(`0x${Buffer.from(buf).reverse().toString("hex")}`);
+  const bits = BigInt(buf.length * 8);
+  const signBit = 1n << (bits - 1n);
+  const full = 1n << bits;
+  const signed = (unsigned & signBit) !== 0n ? unsigned - full : unsigned;
+  const num = Number(signed);
+  return Number.isSafeInteger(num) ? num : signed.toString();
+}
+
+function formatGuid(buf) {
+  if (buf.length !== 16) return `0x${buf.toString("hex")}`;
+  const a = buf.readUInt32LE(0).toString(16).padStart(8, "0");
+  const b = buf.readUInt16LE(4).toString(16).padStart(4, "0");
+  const c = buf.readUInt16LE(6).toString(16).padStart(4, "0");
+  const d = buf.subarray(8, 10).toString("hex");
+  const e = buf.subarray(10, 16).toString("hex");
+  return `'${a}-${b}-${c}-${d}-${e}'`;
+}
+
+function readRpcVarData(body, pos, prefixBytes) {
+  if (prefixBytes === 0) return { nextPos: pos, data: Buffer.alloc(0), isNull: false };
+  if (prefixBytes === 8) {
+    if (pos + 8 > body.length) return null;
+    const totalLen = body.readBigUInt64LE(pos);
+    pos += 8;
+    if (totalLen === 0xffffffffffffffffn) return { nextPos: pos, data: null, isNull: true };
+    const chunks = [];
+    while (pos + 4 <= body.length) {
+      const chunkLen = body.readUInt32LE(pos);
+      pos += 4;
+      if (chunkLen === 0) break;
+      if (pos + chunkLen > body.length) return null;
+      chunks.push(body.subarray(pos, pos + chunkLen));
+      pos += chunkLen;
+    }
+    return { nextPos: pos, data: Buffer.concat(chunks), isNull: false };
+  }
+
+  if (pos + prefixBytes > body.length) return null;
+  const len = prefixBytes === 1 ? body[pos] : prefixBytes === 2 ? body.readUInt16LE(pos) : body.readUInt32LE(pos);
+  pos += prefixBytes;
+  const nullLen = prefixBytes === 1 ? 0xff : prefixBytes === 2 ? 0xffff : 0xffffffff;
+  if (len === nullLen) return { nextPos: pos, data: null, isNull: true };
+  if (pos + len > body.length) return null;
+  return { nextPos: pos + len, data: body.subarray(pos, pos + len), isNull: false };
+}
+
+function parseRpcParam(body, pos, index) {
+  if (pos >= body.length) return null;
+  const nameLen = body[pos];
+  pos += 1;
+  if (pos + nameLen * 2 + 2 > body.length) return null;
+  const rawName = nameLen > 0 ? body.subarray(pos, pos + nameLen * 2).toString("utf16le") : `p${index}`;
+  const name = rawName.startsWith("@") ? rawName : `@${rawName}`;
+  pos += nameLen * 2;
+
+  pos += 1; // status flags
+  if (pos >= body.length) return null;
+  const type = body[pos];
+  pos += 1;
+
+  const meta = { type, prefixBytes: 0, kind: "unknown", scale: 0 };
+  switch (type) {
+    case 0x30: meta.kind = "int"; meta.fixedLen = 1; break;
+    case 0x32: meta.kind = "bit"; meta.fixedLen = 1; break;
+    case 0x34: meta.kind = "int"; meta.fixedLen = 2; break;
+    case 0x38: meta.kind = "int"; meta.fixedLen = 4; break;
+    case 0x7f: meta.kind = "int"; meta.fixedLen = 8; break;
+    case 0x3b: meta.kind = "float"; meta.fixedLen = 4; break;
+    case 0x3e: meta.kind = "float"; meta.fixedLen = 8; break;
+    case 0x26:
+    case 0x68:
+    case 0x6d:
+    case 0x6e:
+    case 0x6f:
+    case 0x24:
+      if (pos + 1 > body.length) return null;
+      meta.maxLen = body[pos];
+      pos += 1;
+      meta.prefixBytes = 1;
+      meta.kind = type === 0x26 ? "int"
+        : type === 0x68 ? "bit"
+        : type === 0x6d ? "float"
+        : type === 0x24 ? "guid"
+        : "binary";
+      break;
+    case 0x6a:
+    case 0x6c:
+      if (pos + 3 > body.length) return null;
+      meta.maxLen = body[pos];
+      meta.precision = body[pos + 1];
+      meta.scale = body[pos + 2];
+      pos += 3;
+      meta.prefixBytes = 1;
+      meta.kind = "decimal";
+      break;
+    case 0xa5:
+    case 0xad:
+      if (pos + 2 > body.length) return null;
+      meta.maxLen = body.readUInt16LE(pos);
+      pos += 2;
+      meta.prefixBytes = 2;
+      meta.kind = "binary";
+      break;
+    case 0xa7:
+    case 0xaf:
+      if (pos + 7 > body.length) return null;
+      meta.maxLen = body.readUInt16LE(pos);
+      pos += 2;
+      pos += 5;
+      meta.prefixBytes = 2;
+      meta.kind = "text";
+      meta.unicode = false;
+      break;
+    case 0xe7:
+    case 0xef:
+      if (pos + 7 > body.length) return null;
+      meta.maxLen = body.readUInt16LE(pos);
+      pos += 2;
+      pos += 5;
+      meta.prefixBytes = meta.maxLen === 0xffff ? 8 : 2;
+      meta.kind = "text";
+      meta.unicode = true;
+      break;
+    case 0x28:
+    case 0x29:
+    case 0x2a:
+    case 0x2b:
+      if (pos + 1 > body.length) return null;
+      meta.scale = body[pos];
+      pos += 1;
+      meta.prefixBytes = 1;
+      meta.kind = "binary";
+      break;
+    default:
+      meta.kind = "unknown";
+      meta.prefixBytes = 1;
+      break;
+  }
+
+  let value = "?";
+  if (meta.fixedLen) {
+    if (pos + meta.fixedLen > body.length) return null;
+    const data = body.subarray(pos, pos + meta.fixedLen);
+    pos += meta.fixedLen;
+    if (meta.kind === "int") value = String(readIntLEAny(data));
+    else if (meta.kind === "bit") value = data[0] ? "1" : "0";
+    else if (meta.kind === "float") value = String(meta.fixedLen === 4 ? data.readFloatLE(0) : data.readDoubleLE(0));
+    else value = `0x${data.toString("hex")}`;
+  } else {
+    const dataInfo = readRpcVarData(body, pos, meta.prefixBytes);
+    if (!dataInfo) return null;
+    pos = dataInfo.nextPos;
+    if (dataInfo.isNull) {
+      value = "NULL";
+    } else {
+      const data = dataInfo.data || Buffer.alloc(0);
+      if (meta.kind === "text") {
+        value = quoteSqlString(meta.unicode ? data.toString("utf16le") : data.toString("utf8"), meta.unicode);
+      } else if (meta.kind === "int") {
+        value = String(readIntLEAny(data));
+      } else if (meta.kind === "bit") {
+        value = data.length > 0 && data[0] ? "1" : "0";
+      } else if (meta.kind === "float") {
+        value = data.length === 4 ? String(data.readFloatLE(0)) : data.length === 8 ? String(data.readDoubleLE(0)) : `0x${data.toString("hex")}`;
+      } else if (meta.kind === "guid") {
+        value = formatGuid(data);
+      } else if (meta.kind === "decimal" && data.length >= 1) {
+        const sign = data[0] === 0 ? "-" : "";
+        const raw = BigInt(`0x${Buffer.from(data.subarray(1)).reverse().toString("hex") || "0"}`);
+        const scale = BigInt(meta.scale || 0);
+        const div = 10n ** scale;
+        const intPart = raw / div;
+        const fracPart = scale > 0n ? `.${(raw % div).toString().padStart(Number(scale), "0")}` : "";
+        value = `${sign}${intPart}${fracPart}`;
+      } else {
+        value = `0x${data.toString("hex")}`;
+      }
+    }
+  }
+
+  return { nextPos: pos, rendered: `${name}=${value}` };
+}
+
+function extractFirstRpcTextParam(body, pos) {
+  if (pos + 2 > body.length) return null;
+
+  const nameLen = body[pos];
+  pos += 1;
+  if (pos + nameLen * 2 + 2 > body.length) return null;
+  pos += nameLen * 2;
+
+  pos += 1; // status flags
+  const type = body[pos];
+  pos += 1;
+
+  if (type !== 0xE7 && type !== 0xEF && type !== 0xA7 && type !== 0xAF) return null;
+  if (pos + 2 + 5 > body.length) return null;
+
+  const declaredMaxLen = body.readUInt16LE(pos);
+  pos += 2;
+  pos += 5; // collation
+
+  if (declaredMaxLen === 0xffff) {
+    if (pos + 8 > body.length) return null;
+    const totalLen = body.readBigUInt64LE(pos);
+    pos += 8;
+    if (totalLen === 0xffffffffffffffffn) return null;
+
+    const chunks = [];
+    while (pos + 4 <= body.length) {
+      const chunkLen = body.readUInt32LE(pos);
+      pos += 4;
+      if (chunkLen === 0) break;
+      if (pos + chunkLen > body.length) return null;
+      chunks.push(body.subarray(pos, pos + chunkLen));
+      pos += chunkLen;
+    }
+    return chunks.length > 0 ? decodeRpcTextValue(type, Buffer.concat(chunks)) : null;
+  }
+
+  if (pos + 2 > body.length) return null;
+  const valueLen = body.readUInt16LE(pos);
+  pos += 2;
+  if (valueLen === 0xffff || pos + valueLen > body.length) return null;
+  return decodeRpcTextValue(type, body.subarray(pos, pos + valueLen));
+}
+
 function extractRpc(pkt) {
   const body = pkt.subarray(TDS_HDR);
   if (body.length < 4) return null;
@@ -224,20 +474,45 @@ function extractRpc(pkt) {
   if (pos + 2 > body.length) return null;
   const nameLen = body.readUInt16LE(pos);
   pos += 2;
+  let procName = null;
   if (nameLen === 0xffff) {
     if (pos + 2 > body.length) return null;
     const procId = body.readUInt16LE(pos);
+    pos += 2;
     const builtins = { 1: "sp_cursor", 2: "sp_cursoropen", 3: "sp_cursorprepare",
       4: "sp_cursorexecute", 5: "sp_cursorprepexec", 6: "sp_cursorunprepare",
       7: "sp_cursorfetch", 8: "sp_cursoroption", 9: "sp_cursorclose",
       10: "sp_executesql", 11: "sp_prepare", 12: "sp_execute",
       13: "sp_prepexec", 14: "sp_prepexecrpc", 15: "sp_unprepare" };
-    return builtins[procId] || `proc_id=${procId}`;
+    procName = builtins[procId] || `proc_id=${procId}`;
+  } else if (nameLen > 0 && pos + nameLen * 2 <= body.length) {
+    procName = body.subarray(pos, pos + nameLen * 2).toString("utf16le");
+    pos += nameLen * 2;
   }
-  if (nameLen > 0 && pos + nameLen * 2 <= body.length) {
-    return body.subarray(pos, pos + nameLen * 2).toString("utf16le");
+  if (!procName) return null;
+  if (pos + 2 > body.length) return procName;
+
+  pos += 2; // option flags
+
+  if (procName === "sp_executesql") {
+    const sql = extractFirstRpcTextParam(body, pos);
+    if (sql) return sql;
   }
-  return null;
+
+  const params = [];
+  let idx = 1;
+  while (pos < body.length) {
+    const parsed = parseRpcParam(body, pos, idx);
+    if (!parsed) break;
+    params.push(parsed.rendered);
+    if (parsed.nextPos <= pos) break;
+    pos = parsed.nextPos;
+    idx += 1;
+  }
+
+  if (params.length > 0) return `EXEC ${procName} ${params.join(", ")}`;
+
+  return procName;
 }
 
 function parseFeatureExt(featureExt) {
@@ -268,6 +543,62 @@ function parseFeatureExt(featureExt) {
 
 function hexPreview(buf, max = 32) {
   return buf.subarray(0, Math.min(buf.length, max)).toString("hex");
+}
+
+function logTdsPacket(connId, pkt) {
+  const type = pkt[0];
+  if (type === TYPE.SQL_BATCH) {
+    const sql = extractSqlBatch(pkt);
+    if (sql) logQuery(connId, "SQL", sql);
+  } else if (type === TYPE.RPC) {
+    const proc = extractRpc(pkt);
+    if (proc) logQuery(connId, "RPC", proc);
+  }
+}
+
+function drainTdsPackets(connId, buf) {
+  let work = buf;
+  while (work.length >= TDS_HDR) {
+    const pktLen = work.readUInt16BE(2);
+    if (pktLen < TDS_HDR || work.length < pktLen) break;
+    const pkt = Buffer.from(work.subarray(0, pktLen));
+    work = work.subarray(pktLen);
+    logTdsPacket(connId, pkt);
+  }
+  return work;
+}
+
+function inspectTransparentClientChunk(connId, chunk, state) {
+  state.buf = Buffer.concat([state.buf, chunk]);
+
+  while (state.buf.length > 0) {
+    if (state.buf[0] !== 0x53) {
+      state.plainTdsBuf = Buffer.concat([state.plainTdsBuf, state.buf]);
+      state.buf = Buffer.alloc(0);
+      state.plainTdsBuf = drainTdsPackets(connId, state.plainTdsBuf);
+      return;
+    }
+
+    if (state.buf.length < 16) return;
+
+    const smpLen = state.buf.readUInt32LE(4);
+    if (smpLen < 16) {
+      log("ERROR", connId, `Invalid SMP frame length ${smpLen} hex=${hexPreview(state.buf, 32)}`);
+      state.buf = Buffer.alloc(0);
+      return;
+    }
+    if (state.buf.length < smpLen) return;
+
+    const sessionId = state.buf.readUInt16LE(2);
+    const payload = Buffer.from(state.buf.subarray(16, smpLen));
+    state.buf = state.buf.subarray(smpLen);
+
+    if (payload.length === 0) continue;
+
+    const key = String(sessionId);
+    const sessionBuf = Buffer.concat([state.sessionTds.get(key) || Buffer.alloc(0), payload]);
+    state.sessionTds.set(key, drainTdsPackets(connId, sessionBuf));
+  }
 }
 
 function rewriteLogin7(tdsPacket, creds, connId) {
@@ -394,6 +725,11 @@ function handleConnection(client) {
   let loginResponseLogged = false;
   let postLoginTimer = null;
   let transparentPostLogin = false;
+  const transparentLogState = {
+    buf: Buffer.alloc(0),
+    plainTdsBuf: Buffer.alloc(0),
+    sessionTds: new Map(),
+  };
 
   const upstream = net.createConnection(config.upstream, () => {
     log("INFO", id, `Upstream connected → ${config.upstream.host}:${config.upstream.port}`);
@@ -424,6 +760,7 @@ function handleConnection(client) {
     txClient += chunk.length;
 
     if (transparentPostLogin) {
+      inspectTransparentClientChunk(id, chunk, transparentLogState);
       upstream.write(chunk);
       return;
     }
@@ -459,6 +796,7 @@ function handleConnection(client) {
           transparentPostLogin = true;
           if (cBuf.length > 0) {
             log("INFO", id, `→ switching to transparent post-login tunnel (${cBuf.length} buffered bytes)`);
+            inspectTransparentClientChunk(id, cBuf, transparentLogState);
             upstream.write(cBuf);
             cBuf = Buffer.alloc(0);
           }
@@ -468,6 +806,7 @@ function handleConnection(client) {
           upstream.write(pkt);
         }
       } else {
+        logTdsPacket(id, pkt);
         upstream.write(pkt);
       }
     }
