@@ -1,0 +1,13 @@
+{
+  "name": "mssqlproxy",
+  "version": "2.0.0",
+  "description": "TDS proxy for Microsoft SQL Server with credential injection",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7"
+  }
+}
